@@ -1,0 +1,1781 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>FxMaster - Smart Currency Timing</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+</head>
+<body>
+  <div id="root"></div>
+  
+  <script type="text/babel">
+    const { useState, useEffect, useCallback } = React;
+
+    const CurrencyTimingTool = () => {
+      const [pairData, setPairData] = useState(null);
+      const [loading, setLoading] = useState(true);
+      const [loadingStatus, setLoadingStatus] = useState('Initializing...');
+      const [error, setError] = useState(null);
+      const [lastUpdated, setLastUpdated] = useState(null);
+      const [apiDataDate, setApiDataDate] = useState(null);
+      const [refreshStatus, setRefreshStatus] = useState(null); // 'success', 'no-change', 'error'
+      const [editingAlert, setEditingAlert] = useState(null);
+      const [tempTarget, setTempTarget] = useState('');
+      
+      // Load from localStorage or use defaults
+      const loadFromStorage = (key, defaultValue) => {
+        try {
+          const saved = localStorage.getItem(key);
+          return saved ? JSON.parse(saved) : defaultValue;
+        } catch (e) {
+          return defaultValue;
+        }
+      };
+
+      const [alerts, setAlerts] = useState(() => loadFromStorage('currency-tool-alerts', {}));
+      const [holdings, setHoldings] = useState(() => loadFromStorage('currency-tool-holdings', {
+        THB: 0,
+        USD: 0,
+        EUR: 0,
+        PHP: 0,
+        SGD: 0,
+        CAD: 0
+      }));
+      const [targetAllocation, setTargetAllocation] = useState(() => loadFromStorage('currency-tool-targets', {
+        THB: 40,
+        USD: 30,
+        EUR: 15,
+        PHP: 5,
+        SGD: 5,
+        CAD: 5
+      }));
+      
+      // Save to localStorage when holdings or targets change
+      useEffect(() => {
+        localStorage.setItem('currency-tool-holdings', JSON.stringify(holdings));
+      }, [holdings]);
+      
+      useEffect(() => {
+        localStorage.setItem('currency-tool-targets', JSON.stringify(targetAllocation));
+      }, [targetAllocation]);
+      
+      useEffect(() => {
+        localStorage.setItem('currency-tool-alerts', JSON.stringify(alerts));
+      }, [alerts]);
+
+      const [showHoldings, setShowHoldings] = useState(true);
+      const [showBarChart, setShowBarChart] = useState(false);
+      const [showTransferCalc, setShowTransferCalc] = useState(false);
+      const [transferCalc, setTransferCalc] = useState({
+        fromCurrency: 'THB',
+        toCurrency: 'USD',
+      });
+      const [tcSend, setTcSend] = useState('');
+      const [tcReceive, setTcReceive] = useState('');
+      const [tcActiveField, setTcActiveField] = useState('send');
+      const [tcBankRate, setTcBankRate] = useState('');
+      const [tcSendFee, setTcSendFee] = useState('');
+      const [tcWireFee, setTcWireFee] = useState('');
+      
+      // Target allocation input mode: 'percent' or 'value'
+      const [targetInputMode, setTargetInputMode] = useState('percent');
+      const [targetActiveField, setTargetActiveField] = useState({ currency: null, type: null });
+      const [targetValues, setTargetValues] = useState({ THB: '', USD: '', EUR: '', PHP: '', SGD: '', CAD: '' });
+
+      const currencyInfo = {
+        THB: { flag: '🇹🇭', name: 'Baht', symbol: '฿' },
+        USD: { flag: '🇺🇸', name: 'Dollar', symbol: '$' },
+        EUR: { flag: '🇪🇺', name: 'Euro', symbol: '€' },
+        PHP: { flag: '🇵🇭', name: 'Peso', symbol: '₱' },
+        SGD: { flag: '🇸🇬', name: 'Singapore Dollar', symbol: 'S$' },
+        CAD: { flag: '🇨🇦', name: 'Canadian Dollar', symbol: 'C$' },
+      };
+
+      const currencyColors = {
+        THB: '#4F46E5', // Indigo
+        USD: '#059669', // Green
+        EUR: '#2563EB', // Blue
+        PHP: '#DC2626', // Red
+        SGD: '#D97706', // Amber
+        CAD: '#7C3AED', // Purple
+      };
+
+      // Generate sections dynamically based on currencies with holdings > 0
+      const getActiveCurrencies = () => {
+        const withHoldings = Object.keys(holdings).filter(c => holdings[c] > 0);
+        // If no holdings entered, default to THB, USD, EUR
+        if (withHoldings.length === 0) {
+          return ['THB', 'USD', 'EUR'];
+        }
+        return withHoldings;
+      };
+
+      const generateSections = () => {
+        const activeCurrencies = getActiveCurrencies();
+        // Target currencies = all currencies you can buy
+        const allTargetCurrencies = ['USD', 'EUR', 'THB', 'PHP', 'SGD', 'CAD'];
+        
+        return allTargetCurrencies.map(target => {
+          // From currencies = active currencies except the target
+          const fromCurrencies = activeCurrencies.filter(c => c !== target);
+          return {
+            id: `buy-${target.toLowerCase()}`,
+            title: `Buying ${target}`,
+            targetFlag: currencyInfo[target].flag,
+            target: target,
+            pairs: fromCurrencies.map(from => ({
+              pair: `${from}/${target}`,
+              from: from
+            }))
+          };
+        }).filter(section => section.pairs.length > 0);
+      };
+
+      const [showSections, setShowSections] = useState({
+        'buy-usd': false,
+        'buy-eur': false,
+        'buy-thb': false,
+        'buy-php': false,
+        'buy-sgd': false,
+        'buy-cad': false,
+      });
+      const [showSummary, setShowSummary] = useState(true);
+
+      const fetchData = useCallback(async () => {
+        console.log('Fetching data...');
+        setLoading(true);
+        setError(null);
+        setRefreshStatus(null);
+        setLoadingStatus('Connecting to API...');
+        
+        const previousDataDate = apiDataDate;
+        
+        try {
+          const today = new Date();
+          const threeYearsAgo = new Date(today);
+          threeYearsAgo.setFullYear(today.getFullYear() - 3);
+          
+          const formatDate = (d) => d.toISOString().split('T')[0];
+          
+          setLoadingStatus('Fetching 3 years of historical data...');
+          
+          // Frankfurter API - fetch historical data with EUR as base
+          const historyUrl = `https://api.frankfurter.app/${formatDate(threeYearsAgo)}..${formatDate(today)}?to=USD,THB,PHP,SGD,CAD`;
+          
+          console.log('Fetching:', historyUrl);
+          const historyRes = await fetch(historyUrl);
+          if (!historyRes.ok) throw new Error(`Failed to fetch historical data: ${historyRes.status}`);
+          const historyData = await historyRes.json();
+          console.log('Historical data received:', Object.keys(historyData.rates).length, 'days');
+          
+          setLoadingStatus('Fetching latest rates...');
+          
+          // Get latest rates
+          const latestUrl = 'https://api.frankfurter.app/latest?to=USD,THB,PHP,SGD,CAD';
+          const latestRes = await fetch(latestUrl);
+          if (!latestRes.ok) throw new Error(`Failed to fetch latest rates: ${latestRes.status}`);
+          const latestData = await latestRes.json();
+          console.log('Latest rates:', latestData.rates, 'Date:', latestData.date);
+          
+          // Track the API data date
+          const newDataDate = latestData.date;
+          setApiDataDate(newDataDate);
+          
+          // Check if data actually changed
+          if (previousDataDate && previousDataDate === newDataDate) {
+            setRefreshStatus('no-change');
+          } else if (previousDataDate && previousDataDate !== newDataDate) {
+            setRefreshStatus('new-data');
+          } else {
+            setRefreshStatus('success');
+          }
+          
+          setLoadingStatus('Processing data...');
+          
+          // Process the data
+          const rates = historyData.rates;
+          const dates = Object.keys(rates).sort();
+          
+          const buildPairData = (dates, rates, latest) => {
+            const calcPairRates = (date) => {
+              const r = rates[date];
+              if (!r) return null;
+              
+              return {
+                // To USD
+                'THB/USD': r.THB / r.USD,
+                'EUR/USD': 1 / r.USD,
+                'PHP/USD': r.PHP / r.USD,
+                'SGD/USD': r.SGD / r.USD,
+                'CAD/USD': r.CAD / r.USD,
+                // To EUR
+                'THB/EUR': r.THB,
+                'USD/EUR': r.USD,
+                'PHP/EUR': r.PHP,
+                'SGD/EUR': r.SGD,
+                'CAD/EUR': r.CAD,
+                // To THB
+                'USD/THB': r.USD / r.THB,
+                'EUR/THB': 1 / r.THB,
+                'PHP/THB': r.PHP / r.THB,
+                'SGD/THB': r.SGD / r.THB,
+                'CAD/THB': r.CAD / r.THB,
+                // To SGD
+                'THB/SGD': r.THB / r.SGD,
+                'USD/SGD': r.USD / r.SGD,
+                'EUR/SGD': 1 / r.SGD,
+                'PHP/SGD': r.PHP / r.SGD,
+                'CAD/SGD': r.CAD / r.SGD,
+                // To CAD
+                'THB/CAD': r.THB / r.CAD,
+                'USD/CAD': r.USD / r.CAD,
+                'EUR/CAD': 1 / r.CAD,
+                'PHP/CAD': r.PHP / r.CAD,
+                'SGD/CAD': r.SGD / r.CAD,
+                // To PHP
+                'THB/PHP': r.THB / r.PHP,
+                'USD/PHP': r.USD / r.PHP,
+                'EUR/PHP': 1 / r.PHP,
+                'SGD/PHP': r.SGD / r.PHP,
+                'CAD/PHP': r.CAD / r.PHP,
+              };
+            };
+            
+            const currentRates = {
+              // To USD
+              'THB/USD': latest.rates.THB / latest.rates.USD,
+              'EUR/USD': 1 / latest.rates.USD,
+              'PHP/USD': latest.rates.PHP / latest.rates.USD,
+              'SGD/USD': latest.rates.SGD / latest.rates.USD,
+              'CAD/USD': latest.rates.CAD / latest.rates.USD,
+              // To EUR
+              'THB/EUR': latest.rates.THB,
+              'USD/EUR': latest.rates.USD,
+              'PHP/EUR': latest.rates.PHP,
+              'SGD/EUR': latest.rates.SGD,
+              'CAD/EUR': latest.rates.CAD,
+              // To THB
+              'USD/THB': latest.rates.USD / latest.rates.THB,
+              'EUR/THB': 1 / latest.rates.THB,
+              'PHP/THB': latest.rates.PHP / latest.rates.THB,
+              'SGD/THB': latest.rates.SGD / latest.rates.THB,
+              'CAD/THB': latest.rates.CAD / latest.rates.THB,
+              // To SGD
+              'THB/SGD': latest.rates.THB / latest.rates.SGD,
+              'USD/SGD': latest.rates.USD / latest.rates.SGD,
+              'EUR/SGD': 1 / latest.rates.SGD,
+              'PHP/SGD': latest.rates.PHP / latest.rates.SGD,
+              'CAD/SGD': latest.rates.CAD / latest.rates.SGD,
+              // To CAD
+              'THB/CAD': latest.rates.THB / latest.rates.CAD,
+              'USD/CAD': latest.rates.USD / latest.rates.CAD,
+              'EUR/CAD': 1 / latest.rates.CAD,
+              'PHP/CAD': latest.rates.PHP / latest.rates.CAD,
+              'SGD/CAD': latest.rates.SGD / latest.rates.CAD,
+              // To PHP
+              'THB/PHP': latest.rates.THB / latest.rates.PHP,
+              'USD/PHP': latest.rates.USD / latest.rates.PHP,
+              'EUR/PHP': 1 / latest.rates.PHP,
+              'SGD/PHP': latest.rates.SGD / latest.rates.PHP,
+              'CAD/PHP': latest.rates.CAD / latest.rates.PHP,
+            };
+            
+            const pairHistory = {};
+            const pairs = Object.keys(currentRates);
+            
+            pairs.forEach(pair => {
+              pairHistory[pair] = [];
+            });
+            
+            dates.forEach(date => {
+              const dayRates = calcPairRates(date);
+              if (dayRates) {
+                pairs.forEach(pair => {
+                  pairHistory[pair].push({ date, rate: dayRates[pair] });
+                });
+              }
+            });
+            
+            const result = {};
+            
+            pairs.forEach(pair => {
+              const history = pairHistory[pair];
+              const current = currentRates[pair];
+              
+              const allRates = history.map(h => h.rate);
+              
+              const calcPercentile = (rates, current) => {
+                const worse = rates.filter(r => r > current).length;
+                return Math.round((worse / rates.length) * 100);
+              };
+              
+              const getRecentRates = (days) => {
+                const cutoff = new Date();
+                cutoff.setDate(cutoff.getDate() - days);
+                return history.filter(h => new Date(h.date) >= cutoff).map(h => h.rate);
+              };
+              
+              const rates3m = getRecentRates(90);
+              const rates6m = getRecentRates(180);
+              const rates9m = getRecentRates(270);
+              const rates12m = getRecentRates(365);
+              const rates3y = allRates;
+              
+              const avg = (arr) => arr.length > 0 ? arr.reduce((a, b) => a + b, 0) / arr.length : 0;
+              
+              const rates30d = getRecentRates(30);
+              
+              const thirtyDaysAgo = new Date();
+              thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+              const monthAgoEntry = [...history].reverse().find(h => new Date(h.date) <= thirtyDaysAgo);
+              
+              result[pair] = {
+                current,
+                avg30d: avg(rates30d),
+                avg1y: avg(rates12m),
+                avg3y: avg(rates3y),
+                monthAgo: monthAgoEntry?.rate || current,
+                yearHigh: Math.max(...rates12m),
+                yearLow: Math.min(...rates12m),
+                percentile3m: calcPercentile(rates3m, current),
+                percentile6m: calcPercentile(rates6m, current),
+                percentile9m: calcPercentile(rates9m, current),
+                percentile12m: calcPercentile(rates12m, current),
+                percentile3y: calcPercentile(rates3y, current),
+              };
+            });
+            
+            return result;
+          };
+          
+          const processedData = buildPairData(dates, rates, latestData);
+          console.log('Processed data:', processedData);
+          setPairData(processedData);
+          setLastUpdated(new Date());
+          
+        } catch (err) {
+          console.error('Error fetching data:', err);
+          setError(err.message);
+        } finally {
+          setLoading(false);
+        }
+      }, []);
+
+      useEffect(() => {
+        fetchData();
+      }, [fetchData]);
+
+      // Auto-clear refresh status after 5 seconds
+      useEffect(() => {
+        if (refreshStatus) {
+          const timer = setTimeout(() => {
+            setRefreshStatus(null);
+          }, 5000);
+          return () => clearTimeout(timer);
+        }
+      }, [refreshStatus]);
+
+      const getRarityLabel = (percentile3y) => {
+        if (percentile3y >= 95) return { label: 'Exceptional', sub: 'Best in 3 years', color: 'text-green-700', bg: 'bg-green-100', fire: '🔥🔥🔥' };
+        if (percentile3y >= 85) return { label: 'Rare', sub: 'Top 15% in 3 years', color: 'text-green-600', bg: 'bg-green-50', fire: '🔥🔥' };
+        if (percentile3y >= 70) return { label: 'Good', sub: 'Above average', color: 'text-lime-600', bg: 'bg-lime-50', fire: '🔥' };
+        if (percentile3y >= 30) return { label: 'Normal', sub: 'Typical range', color: 'text-gray-600', bg: 'bg-gray-100', fire: '' };
+        if (percentile3y >= 15) return { label: 'Poor', sub: 'Below average', color: 'text-orange-600', bg: 'bg-orange-50', fire: '' };
+        return { label: 'Bad timing', sub: 'Bottom 15% in 3 years', color: 'text-red-600', bg: 'bg-red-50', fire: '' };
+      };
+
+      const calculateFavorability = (data) => {
+        const vsAvg1y = ((data.avg1y - data.current) / data.avg1y) * 100;
+        return vsAvg1y;
+      };
+
+      const getAllFavorabilities = () => {
+        if (!pairData) return [];
+        const results = [];
+        generateSections().forEach(section => {
+          section.pairs.filter(Boolean).forEach(({ pair, from }) => {
+            const data = pairData[pair];
+            if (data) {
+              const score = calculateFavorability(data);
+              const target = pair.split('/')[1];
+              results.push({ pair, from, target, score, data });
+            }
+          });
+        });
+        return results;
+      };
+
+      const getSummaryRecommendations = () => {
+        const all = getAllFavorabilities();
+        
+        const bestBuys = all
+          .filter(x => x.data.percentile3y >= 70)
+          .sort((a, b) => b.data.percentile3y - a.data.percentile3y)
+          .slice(0, 3);
+        
+        const currencyStrength = {};
+        all.forEach(({ from, score, data }) => {
+          if (!currencyStrength[from]) currencyStrength[from] = { scores: [], percentiles: [] };
+          currencyStrength[from].scores.push(score);
+          currencyStrength[from].percentiles.push(data.percentile3y);
+        });
+        
+        const strengthRanking = Object.entries(currencyStrength).map(([currency, { scores, percentiles }]) => ({
+          currency,
+          avgScore: scores.reduce((a, b) => a + b, 0) / scores.length,
+          avgPercentile: percentiles.reduce((a, b) => a + b, 0) / percentiles.length
+        })).sort((a, b) => b.avgPercentile - a.avgPercentile);
+        
+        const reduceExposure = strengthRanking
+          .filter(x => x.avgPercentile < 30)
+          .map(x => ({
+            currency: x.currency,
+            score: x.avgScore,
+            percentile: x.avgPercentile,
+            bestTarget: all
+              .filter(p => p.from === x.currency)
+              .sort((a, b) => b.data.percentile3y - a.data.percentile3y)[0]
+          }));
+        
+        return { bestBuys, reduceExposure, strengthRanking };
+      };
+
+      const getTrend = (current, monthAgo) => {
+        const change = ((current - monthAgo) / monthAgo) * 100;
+        if (change < -1) return { icon: '↓', color: 'text-green-600', label: 'Improving' };
+        if (change > 1) return { icon: '↑', color: 'text-red-600', label: 'Worsening' };
+        return { icon: '→', color: 'text-gray-400', label: 'Stable' };
+      };
+
+      const formatRate = (pair, value) => {
+        if (pair.includes('EUR/USD') || pair.includes('USD/EUR') || pair.includes('USD/THB') || pair.includes('EUR/THB') || pair.includes('PHP/THB')) {
+          return value.toFixed(4);
+        }
+        return value.toFixed(2);
+      };
+
+      // Calculate holdings in THB, USD, EUR equivalent
+      const calculateHoldingsInTHB = () => {
+        if (!pairData) return null;
+        
+        const thbValues = {
+          THB: holdings.THB,
+          USD: holdings.USD * pairData['THB/USD'].current,
+          EUR: holdings.EUR * pairData['THB/EUR'].current,
+          PHP: holdings.PHP * (pairData['THB/USD'].current / pairData['PHP/USD'].current),
+          SGD: holdings.SGD * (pairData['THB/SGD']?.current || (pairData['THB/USD'].current / pairData['SGD/USD'].current)),
+          CAD: holdings.CAD * (pairData['THB/CAD']?.current || (pairData['THB/USD'].current / pairData['CAD/USD'].current)),
+        };
+        
+        const totalTHB = Object.values(thbValues).reduce((a, b) => a + b, 0);
+        const totalUSD = totalTHB / pairData['THB/USD'].current;
+        const totalEUR = totalTHB / pairData['THB/EUR'].current;
+        
+        const allocation = {};
+        Object.keys(thbValues).forEach(curr => {
+          allocation[curr] = totalTHB > 0 ? (thbValues[curr] / totalTHB) * 100 : 0;
+        });
+        
+        return { 
+          thbValues, 
+          total: totalTHB, 
+          totalTHB, 
+          totalUSD, 
+          totalEUR, 
+          allocation 
+        };
+      };
+
+      // Get rebalancing recommendations
+      const getRebalancingAdvice = () => {
+        const holdingsData = calculateHoldingsInTHB();
+        if (!holdingsData || holdingsData.total === 0 || !pairData) return [];
+        
+        const { allocation, total } = holdingsData;
+        const advice = [];
+        
+        Object.keys(targetAllocation).forEach(curr => {
+          const current = allocation[curr];
+          const target = targetAllocation[curr];
+          const diff = current - target;
+          
+          let marketCondition = 'neutral';
+          let percentile = 50;
+          
+          if (curr === 'USD') {
+            percentile = pairData['THB/USD'].percentile3y;
+          } else if (curr === 'EUR') {
+            percentile = pairData['THB/EUR'].percentile3y;
+          } else if (curr === 'PHP') {
+            percentile = 100 - pairData['PHP/THB'].percentile3y;
+          } else if (curr === 'THB') {
+            percentile = (pairData['THB/USD'].percentile3y + pairData['THB/EUR'].percentile3y) / 2;
+          }
+          
+          if (percentile >= 70) marketCondition = 'good_to_buy';
+          else if (percentile <= 30) marketCondition = 'expensive_to_buy';
+          
+          if (Math.abs(diff) > 5) {
+            const targetValue = (target / 100) * total;
+            const currentValue = (current / 100) * total;
+            const diffValue = targetValue - currentValue;
+            
+            advice.push({
+              currency: curr,
+              current: current,
+              target: target,
+              diff: diff,
+              diffValue: diffValue,
+              marketCondition,
+              percentile,
+              priority: Math.abs(diff) * (marketCondition === 'good_to_buy' && diff < 0 ? 2 : 1)
+            });
+          }
+        });
+        
+        return advice.sort((a, b) => b.priority - a.priority);
+      };
+
+      // Modern Donut Chart Component with gradient styling
+      const DonutChart = ({ data, title, size = 130 }) => {
+        const filteredData = Object.fromEntries(
+          Object.entries(data).filter(([_, value]) => value > 0)
+        );
+        const total = Object.values(filteredData).reduce((a, b) => a + b, 0);
+        if (total === 0) return null;
+        
+        const currencyCount = Object.keys(filteredData).length;
+        const radius = size / 2 - 8;
+        const innerRadius = radius * 0.65;
+        const cx = size / 2;
+        const cy = size / 2;
+        
+        // Gradient color pairs for each currency
+        const gradientColors = {
+          THB: ['#6366f1', '#8b5cf6'],
+          USD: ['#10b981', '#34d399'],
+          EUR: ['#3b82f6', '#60a5fa'],
+          PHP: ['#f43f5e', '#fb7185'],
+          SGD: ['#f59e0b', '#fbbf24'],
+          CAD: ['#8b5cf6', '#a78bfa'],
+        };
+        
+        let currentAngle = -90;
+        const segments = [];
+        const legendItems = [];
+        const defs = [];
+        
+        Object.entries(filteredData).forEach(([currency, value], idx) => {
+          const percentage = (value / total) * 100;
+          const angle = (value / total) * 360;
+          const endAngle = currentAngle + angle;
+          
+          const startRad = (currentAngle * Math.PI) / 180;
+          const endRad = (endAngle * Math.PI) / 180;
+          
+          const x1 = cx + radius * Math.cos(startRad);
+          const y1 = cy + radius * Math.sin(startRad);
+          const x2 = cx + radius * Math.cos(endRad);
+          const y2 = cy + radius * Math.sin(endRad);
+          const x3 = cx + innerRadius * Math.cos(endRad);
+          const y3 = cy + innerRadius * Math.sin(endRad);
+          const x4 = cx + innerRadius * Math.cos(startRad);
+          const y4 = cy + innerRadius * Math.sin(startRad);
+          
+          const largeArc = angle > 180 ? 1 : 0;
+          const path = `M ${x1} ${y1} A ${radius} ${radius} 0 ${largeArc} 1 ${x2} ${y2} L ${x3} ${y3} A ${innerRadius} ${innerRadius} 0 ${largeArc} 0 ${x4} ${y4} Z`;
+          
+          const gradId = `donutGrad${idx}`;
+          const colors = gradientColors[currency] || ['#6366f1', '#8b5cf6'];
+          
+          defs.push(
+            <linearGradient key={gradId} id={gradId} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor={colors[0]} />
+              <stop offset="100%" stopColor={colors[1]} />
+            </linearGradient>
+          );
+          
+          segments.push(
+            <path
+              key={currency}
+              d={path}
+              fill={`url(#${gradId})`}
+              stroke="white"
+              strokeWidth="2"
+              style={{ filter: 'drop-shadow(0 2px 3px rgba(0,0,0,0.1))' }}
+            />
+          );
+          
+          legendItems.push({ currency, percentage, color: colors[0] });
+          currentAngle = endAngle;
+        });
+        
+        return (
+          <div className="flex flex-col items-center">
+            <div className="text-xs font-bold uppercase tracking-wider text-transparent bg-clip-text bg-gradient-to-r from-indigo-600 to-purple-600 mb-2">{title}</div>
+            <div className="relative">
+              <svg width={size} height={size} style={{ filter: 'drop-shadow(0 4px 6px rgba(0,0,0,0.07))' }}>
+                <defs>{defs}</defs>
+                <circle cx={cx} cy={cy} r={radius} fill="none" stroke="#f1f5f9" strokeWidth={radius - innerRadius} />
+                {segments}
+                <circle cx={cx} cy={cy} r={innerRadius - 1} fill="white" />
+              </svg>
+              <div className="absolute inset-0 flex items-center justify-center">
+                <div className="text-center leading-tight">
+                  <div className="text-xl font-bold text-transparent bg-clip-text bg-gradient-to-r from-indigo-600 to-purple-600">{currencyCount}</div>
+                  <div className="text-[10px] text-gray-400 font-medium">currencies</div>
+                </div>
+              </div>
+            </div>
+            <div className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 w-full max-w-[160px]">
+              {legendItems.map(({ currency, percentage, color }) => (
+                <div key={currency} className="flex items-center justify-between text-xs">
+                  <div className="flex items-center gap-1.5">
+                    <div className="w-2.5 h-2.5 rounded-sm" style={{ background: `linear-gradient(135deg, ${gradientColors[currency]?.[0]}, ${gradientColors[currency]?.[1]})` }} />
+                    <span className="text-gray-600 font-medium">{currency}</span>
+                  </div>
+                  <span className="text-gray-400 tabular-nums">{percentage.toFixed(0)}%</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        );
+      };
+
+      // Grouped Bar Chart for Allocation Comparison
+      const AllocationBarChart = ({ currentAllocation, targetAllocation }) => {
+        const currencies = Object.keys(targetAllocation).filter(
+          c => currentAllocation[c] > 0 || targetAllocation[c] > 0
+        );
+        
+        if (currencies.length === 0) return null;
+        
+        const maxValue = Math.max(
+          ...currencies.map(c => Math.max(currentAllocation[c] || 0, targetAllocation[c] || 0))
+        );
+        
+        const barHeight = 22;
+        const barGap = 4;
+        const groupGap = 14;
+        const labelWidth = 55;
+        const chartWidth = 240;
+        const chartHeight = currencies.length * (barHeight * 2 + barGap + groupGap);
+        
+        return (
+          <div className="flex flex-col items-center">
+            <div className="text-xs text-gray-500 font-medium mb-3">ALLOCATION COMPARISON</div>
+            <svg width={chartWidth + labelWidth + 50} height={chartHeight + 35}>
+              {/* Legend */}
+              <g transform={`translate(${labelWidth + 10}, 0)`}>
+                <rect x="0" y="0" width="14" height="14" fill="#3B82F6" rx="2" />
+                <text x="18" y="11" fontSize="12" fill="#6B7280">Current</text>
+                <rect x="80" y="0" width="14" height="14" fill="#10B981" rx="2" />
+                <text x="98" y="11" fontSize="12" fill="#6B7280">Target</text>
+              </g>
+              
+              {/* Bars */}
+              <g transform="translate(0, 28)">
+                {currencies.map((currency, idx) => {
+                  const yPos = idx * (barHeight * 2 + barGap + groupGap);
+                  const currentWidth = maxValue > 0 ? (currentAllocation[currency] || 0) / maxValue * chartWidth : 0;
+                  const targetWidth = maxValue > 0 ? (targetAllocation[currency] || 0) / maxValue * chartWidth : 0;
+                  const diff = (currentAllocation[currency] || 0) - (targetAllocation[currency] || 0);
+                  
+                  return (
+                    <g key={currency} transform={`translate(0, ${yPos})`}>
+                      {/* Currency label */}
+                      <text x="0" y={barHeight + barGap/2} fontSize="13" fontWeight="500" fill="#374151">
+                        {currencyInfo[currency]?.flag} {currency}
+                      </text>
+                      
+                      {/* Current bar */}
+                      <rect 
+                        x={labelWidth} 
+                        y="0" 
+                        width={currentWidth} 
+                        height={barHeight} 
+                        fill="#3B82F6" 
+                        rx="3"
+                      />
+                      <text 
+                        x={labelWidth + currentWidth + 4} 
+                        y={barHeight - 5} 
+                        fontSize="12" 
+                        fontWeight="500"
+                        fill="#3B82F6"
+                      >
+                        {(currentAllocation[currency] || 0).toFixed(0)}%
+                      </text>
+                      
+                      {/* Target bar */}
+                      <rect 
+                        x={labelWidth} 
+                        y={barHeight + barGap} 
+                        width={targetWidth} 
+                        height={barHeight} 
+                        fill="#10B981" 
+                        rx="3"
+                      />
+                      <text 
+                        x={labelWidth + targetWidth + 4} 
+                        y={barHeight * 2 + barGap - 5} 
+                        fontSize="12" 
+                        fontWeight="500"
+                        fill="#10B981"
+                      >
+                        {(targetAllocation[currency] || 0).toFixed(0)}%
+                      </text>
+                      
+                      {/* Difference indicator */}
+                      {Math.abs(diff) > 2 && (
+                        <text 
+                          x={chartWidth + labelWidth + 10} 
+                          y={barHeight + barGap/2 + 4} 
+                          fontSize="11" 
+                          fontWeight="600"
+                          fill={diff > 0 ? '#F59E0B' : '#3B82F6'}
+                        >
+                          {diff > 0 ? '↓' : '↑'}{Math.abs(diff).toFixed(0)}%
+                        </text>
+                      )}
+                    </g>
+                  );
+                })}
+              </g>
+            </svg>
+          </div>
+        );
+      };
+
+      // Transfer calculator logic is now inline in the JSX below
+
+      const getBestOption = (pairs) => {
+        if (!pairData) return null;
+        let best = null;
+        let bestPercentile = -Infinity;
+        
+        pairs.filter(Boolean).forEach(({ pair, from }) => {
+          const data = pairData[pair];
+          if (data && data.percentile3y > bestPercentile) {
+            bestPercentile = data.percentile3y;
+            best = from;
+          }
+        });
+        
+        return best;
+      };
+
+      const handleAlertEdit = (pair) => {
+        setEditingAlert(pair);
+        setTempTarget(alerts[pair]?.toString() || '');
+      };
+
+      const saveAlert = (pair) => {
+        const target = parseFloat(tempTarget);
+        if (!isNaN(target)) {
+          setAlerts(prev => ({ ...prev, [pair]: target }));
+        }
+        setEditingAlert(null);
+      };
+
+      const Gauge = ({ percentile3m, percentile6m, percentile9m, percentile12m, percentile3y }) => {
+        const degrees = (percentile3y / 100) * 180;
+        const rarity = getRarityLabel(percentile3y);
+        
+        const getTrendIndicator = () => {
+          const diff = percentile3m - percentile12m;
+          if (diff >= 10) return { icon: '📈', color: 'text-green-600', label: 'At peak - act now' };
+          if (diff <= -10) return { icon: '📉', color: 'text-red-600', label: 'Declining' };
+          return { icon: '→', color: 'text-gray-500', label: 'Stable' };
+        };
+        const trend = getTrendIndicator();
+
+        return (
+          <div className="flex flex-col items-center">
+            <div className="relative w-28 h-16">
+              <svg viewBox="0 0 100 55" className="w-full h-full">
+                <path d="M 10 50 A 40 40 0 0 1 25 20" fill="none" stroke="#ef4444" strokeWidth="10" strokeLinecap="round" />
+                <path d="M 25 20 A 40 40 0 0 1 40 12" fill="none" stroke="#f97316" strokeWidth="10" />
+                <path d="M 40 12 A 40 40 0 0 1 60 12" fill="none" stroke="#eab308" strokeWidth="10" />
+                <path d="M 60 12 A 40 40 0 0 1 75 20" fill="none" stroke="#84cc16" strokeWidth="10" />
+                <path d="M 75 20 A 40 40 0 0 1 90 50" fill="none" stroke="#22c55e" strokeWidth="10" strokeLinecap="round" />
+                <line
+                  x1="50"
+                  y1="50"
+                  x2={50 + 30 * Math.cos((180 - degrees) * Math.PI / 180)}
+                  y2={50 - 30 * Math.sin((180 - degrees) * Math.PI / 180)}
+                  stroke="#1f2937"
+                  strokeWidth="3"
+                  strokeLinecap="round"
+                />
+                <circle cx="50" cy="50" r="5" fill="#1f2937" />
+              </svg>
+            </div>
+            
+            <div className={`${rarity.bg} ${rarity.color} text-sm font-bold px-3 py-1 rounded mt-1 flex items-center gap-1`}>
+              {rarity.fire && <span>{rarity.fire}</span>}
+              <span>{rarity.label}</span>
+            </div>
+            <div className="text-xs text-gray-500 mt-0.5">{rarity.sub}</div>
+            
+            <div className={`text-xs font-medium mt-1 ${trend.color}`}>
+              {trend.icon} {trend.label}
+            </div>
+            
+            <div className="grid grid-cols-4 gap-1 mt-2 text-xs w-full">
+              <div className="text-center">
+                <div className="text-gray-400">3m</div>
+                <div className={`font-medium ${percentile3m >= 70 ? 'text-green-600' : percentile3m <= 30 ? 'text-red-600' : 'text-gray-600'}`}>{percentile3m}%</div>
+              </div>
+              <div className="text-center">
+                <div className="text-gray-400">6m</div>
+                <div className={`font-medium ${percentile6m >= 70 ? 'text-green-600' : percentile6m <= 30 ? 'text-red-600' : 'text-gray-600'}`}>{percentile6m}%</div>
+              </div>
+              <div className="text-center">
+                <div className="text-gray-400">9m</div>
+                <div className={`font-medium ${percentile9m >= 70 ? 'text-green-600' : percentile9m <= 30 ? 'text-red-600' : 'text-gray-600'}`}>{percentile9m}%</div>
+              </div>
+              <div className="text-center">
+                <div className="text-gray-400">12m</div>
+                <div className={`font-medium ${percentile12m >= 70 ? 'text-green-600' : percentile12m <= 30 ? 'text-red-600' : 'text-gray-600'}`}>{percentile12m}%</div>
+              </div>
+            </div>
+          </div>
+        );
+      };
+
+      const ComparisonCard = ({ pair, from, isBest }) => {
+        const data = pairData[pair];
+        if (!data) return null;
+        
+        const info = currencyInfo[from];
+        const trend = getTrend(data.current, data.monthAgo);
+        const isTriggered = alerts[pair] && data.current <= alerts[pair];
+
+        return (
+          <div className={`bg-white rounded-lg border-2 ${isBest ? 'border-green-500' : 'border-gray-200'} p-2 flex flex-col relative`}>
+            {isBest && (
+              <div className="absolute -top-2 left-1/2 -translate-x-1/2 bg-green-500 text-white text-xs font-bold px-2 py-0.5 rounded">
+                BEST
+              </div>
+            )}
+
+            <div className="text-center mb-1 mt-1">
+              <span className="text-xl">{info.flag}</span>
+              <div className="font-bold text-gray-800 text-sm">{from}</div>
+            </div>
+
+            <Gauge 
+              percentile3m={data.percentile3m} 
+              percentile6m={data.percentile6m} 
+              percentile9m={data.percentile9m} 
+              percentile12m={data.percentile12m} 
+              percentile3y={data.percentile3y} 
+            />
+
+            <div className="text-center my-2 py-1 bg-gray-50 rounded">
+              <div className="text-lg font-bold text-gray-900">{formatRate(pair, data.current)}</div>
+              <div className={`text-xs ${trend.color}`}>
+                {trend.icon} {trend.label} vs 30 days ago
+              </div>
+            </div>
+
+            <div className="text-xs space-y-0.5">
+              <div className="flex justify-between items-center">
+                <span className="text-gray-400">30d</span>
+                <span className={data.current < data.avg30d ? 'text-green-600' : data.current > data.avg30d ? 'text-red-600' : 'text-gray-600'}>
+                  {formatRate(pair, data.avg30d)} {data.current < data.avg30d ? '✓' : data.current > data.avg30d ? '✗' : '−'}
+                </span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span className="text-gray-400">1yr</span>
+                <span className={data.current < data.avg1y ? 'text-green-600' : data.current > data.avg1y ? 'text-red-600' : 'text-gray-600'}>
+                  {formatRate(pair, data.avg1y)} {data.current < data.avg1y ? '✓' : data.current > data.avg1y ? '✗' : '−'}
+                </span>
+              </div>
+              <div className="flex justify-between items-center">
+                <span className="text-gray-400">3yr</span>
+                <span className={data.current < data.avg3y ? 'text-green-600' : data.current > data.avg3y ? 'text-red-600' : 'text-gray-600'}>
+                  {formatRate(pair, data.avg3y)} {data.current < data.avg3y ? '✓' : data.current > data.avg3y ? '✗' : '−'}
+                </span>
+              </div>
+            </div>
+
+            <div className="mt-2 pt-2 border-t border-gray-100">
+              {editingAlert === pair ? (
+                <div className="flex gap-1">
+                  <input
+                    type="number"
+                    step="0.0001"
+                    value={tempTarget}
+                    onChange={(e) => setTempTarget(e.target.value)}
+                    className="w-full px-1 py-0.5 text-xs border rounded"
+                    autoFocus
+                  />
+                  <button onClick={() => saveAlert(pair)} className="px-1 bg-blue-600 text-white text-xs rounded">✓</button>
+                  {alerts[pair] && (
+                    <button 
+                      onClick={() => {
+                        setAlerts(prev => {
+                          const newAlerts = { ...prev };
+                          delete newAlerts[pair];
+                          return newAlerts;
+                        });
+                        setEditingAlert(null);
+                      }} 
+                      className="px-1 bg-red-500 text-white text-xs rounded"
+                    >✕</button>
+                  )}
+                </div>
+              ) : (
+                <button
+                  onClick={() => handleAlertEdit(pair)}
+                  className={`w-full py-1 text-xs rounded ${
+                    isTriggered ? 'bg-green-100 text-green-700' : 'text-gray-400 hover:bg-gray-50'
+                  }`}
+                >
+                  {isTriggered ? `🔔 ≤${alerts[pair]}` : alerts[pair] ? `⏰ ≤${alerts[pair]}` : '+ alert'}
+                </button>
+              )}
+            </div>
+          </div>
+        );
+      };
+
+      if (loading) {
+        return (
+          <div className="min-h-screen bg-gray-100 p-3 flex items-center justify-center">
+            <div className="text-center">
+              <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-blue-600 mx-auto mb-4"></div>
+              <div className="text-gray-600 font-medium">{loadingStatus}</div>
+              <div className="text-gray-400 text-sm mt-1">This may take a few seconds</div>
+            </div>
+          </div>
+        );
+      }
+
+      if (error) {
+        return (
+          <div className="min-h-screen bg-gray-100 p-3 flex items-center justify-center">
+            <div className="text-center bg-white rounded-lg p-6 shadow">
+              <div className="text-red-500 text-4xl mb-4">⚠️</div>
+              <div className="text-gray-800 font-medium">Error loading data</div>
+              <div className="text-gray-500 text-sm mt-1 max-w-md">{error}</div>
+              <button 
+                onClick={() => fetchData()}
+                className="mt-4 px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700"
+              >
+                Retry
+              </button>
+            </div>
+          </div>
+        );
+      }
+
+      const { bestBuys, reduceExposure, strengthRanking } = getSummaryRecommendations();
+      const holdingsData = calculateHoldingsInTHB();
+
+      return (
+        <div className="min-h-screen bg-gray-100 p-3">
+          <div className="max-w-3xl mx-auto">
+            {/* Modern Header */}
+            <div className="bg-gradient-to-r from-indigo-600 via-purple-600 to-indigo-700 rounded-xl p-4 mb-4 shadow-lg">
+              <div className="flex justify-between items-center">
+                <div className="flex items-center gap-3">
+                  <div className="w-11 h-11 bg-white rounded-xl shadow flex items-center justify-center">
+                    <svg viewBox="0 0 40 40" className="w-7 h-7">
+                      <defs>
+                        <linearGradient id="logoGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+                          <stop offset="0%" stopColor="#6366f1" />
+                          <stop offset="100%" stopColor="#a855f7" />
+                        </linearGradient>
+                      </defs>
+                      <circle cx="20" cy="20" r="16" fill="none" stroke="url(#logoGrad)" strokeWidth="2.5"/>
+                      <text x="20" y="25" textAnchor="middle" fontSize="14" fontWeight="bold" fill="url(#logoGrad)">Fx</text>
+                    </svg>
+                  </div>
+                  <div>
+                    <h1 className="text-xl font-bold text-white">FxMaster</h1>
+                    <div className="text-xs text-indigo-200">Smart Currency Timing</div>
+                  </div>
+                </div>
+                <button 
+                  onClick={() => fetchData()}
+                  disabled={loading}
+                  className="px-3 py-2 bg-white/20 hover:bg-white/30 text-white text-sm rounded-lg transition-all disabled:opacity-50 flex items-center gap-2"
+                >
+                  <svg className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                  </svg>
+                  {loading ? 'Loading...' : 'Refresh'}
+                </button>
+              </div>
+              <div className="mt-3 pt-3 border-t border-white/20 flex justify-between text-xs text-indigo-200">
+                <span>ECB: {apiDataDate || '...'}</span>
+                <span>{lastUpdated ? `Updated ${lastUpdated.toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}` : ''}</span>
+              </div>
+              {refreshStatus && !loading && (
+                <div className={`mt-2 text-xs px-3 py-1.5 rounded-lg text-center ${
+                  refreshStatus === 'new-data' ? 'bg-green-400/20 text-green-100' :
+                  refreshStatus === 'no-change' ? 'bg-yellow-400/20 text-yellow-100' :
+                  'bg-white/10 text-white'
+                }`}>
+                  {refreshStatus === 'new-data' && '✨ New rates loaded!'}
+                  {refreshStatus === 'no-change' && '📅 No new data yet (ECB updates ~16:00 CET)'}
+                  {refreshStatus === 'success' && '✓ Data loaded'}
+                </div>
+              )}
+            </div>
+
+            {/* Holdings Input Section */}
+            <div className="bg-white rounded-lg border border-gray-200 p-3 mb-4">
+              <div 
+                className="flex justify-between items-center cursor-pointer"
+                onClick={() => setShowHoldings(!showHoldings)}
+              >
+                <h2 className="font-bold text-gray-800">💰 My Holdings & Allocation</h2>
+                <span className="text-gray-400">{showHoldings ? '▼' : '▶'}</span>
+              </div>
+              
+              {showHoldings && (
+                <div className="mt-3">
+                  <div className="grid grid-cols-3 md:grid-cols-6 gap-3 mb-4">
+                    {Object.keys(holdings).map(curr => (
+                      <div key={curr} className="flex flex-col">
+                        <label className="text-xs text-gray-500 mb-1 flex items-center gap-1">
+                          <span>{currencyInfo[curr].flag}</span>
+                          <span>{curr}</span>
+                        </label>
+                        <input
+                          type="number"
+                          value={holdings[curr] || ''}
+                          onChange={(e) => setHoldings(prev => ({ ...prev, [curr]: parseFloat(e.target.value) || 0 }))}
+                          placeholder="0"
+                          className="border rounded px-2 py-1 text-sm w-full"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                  
+                  {/* Donut Charts - Current vs Target */}
+                  {holdingsData && holdingsData.total > 0 && (
+                    <div className="border-t pt-4">
+                      {/* Two donut charts side by side */}
+                      <div className="flex justify-center gap-8 mb-4">
+                        <DonutChart 
+                          data={holdingsData.allocation} 
+                          title="CURRENT"
+                          size={130}
+                        />
+                        <DonutChart 
+                          data={targetAllocation} 
+                          title="TARGET"
+                          size={130}
+                        />
+                      </div>
+                      
+                      {/* Total Holdings */}
+                      <div className="py-3 border-t border-b text-center">
+                        <div className="text-xs font-bold uppercase tracking-wider text-transparent bg-clip-text bg-gradient-to-r from-indigo-600 to-purple-600 mb-1">Total Value</div>
+                        <div className="text-lg font-semibold text-gray-700">
+                          🇹🇭 ฿{holdingsData.totalTHB.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                          <span className="text-gray-300 mx-2">≈</span>
+                          🇺🇸 ${holdingsData.totalUSD.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                          <span className="text-gray-300 mx-2">≈</span>
+                          🇪🇺 €{holdingsData.totalEUR.toLocaleString(undefined, { maximumFractionDigits: 0 })}
+                        </div>
+                      </div>
+                      
+                      {/* Collapsible Bar Chart Section with Adjust Targets */}
+                      <div className="mt-4">
+                        <div 
+                          className="flex justify-between items-center cursor-pointer"
+                          onClick={() => setShowBarChart(!showBarChart)}
+                        >
+                          <h3 className="font-bold text-gray-800">📊 Allocation Details</h3>
+                          <span className="text-gray-400">{showBarChart ? '▼' : '▶'}</span>
+                        </div>
+                        {showBarChart && (() => {
+                          const totalValue = holdingsData.totalTHB;
+                          
+                          const handlePercentChange = (curr, newPercent) => {
+                            const pct = parseFloat(newPercent) || 0;
+                            setTargetAllocation(prev => ({ ...prev, [curr]: pct }));
+                            const newValue = (pct / 100) * totalValue;
+                            setTargetValues(prev => ({ ...prev, [curr]: newValue > 0 ? newValue.toFixed(0) : '' }));
+                            setTargetActiveField({ currency: curr, type: 'percent' });
+                          };
+                          
+                          const handleValueChange = (curr, newValue) => {
+                            const val = parseFloat(newValue) || 0;
+                            setTargetValues(prev => ({ ...prev, [curr]: newValue }));
+                            if (totalValue > 0) {
+                              const newPercent = (val / totalValue) * 100;
+                              setTargetAllocation(prev => ({ ...prev, [curr]: Math.round(newPercent * 10) / 10 }));
+                            }
+                            setTargetActiveField({ currency: curr, type: 'value' });
+                          };
+                          
+                          const getTargetValue = (curr) => {
+                            if (targetActiveField.currency === curr && targetActiveField.type === 'value') {
+                              return targetValues[curr];
+                            }
+                            const val = (targetAllocation[curr] / 100) * totalValue;
+                            return val > 0 ? Math.round(val).toLocaleString() : '';
+                          };
+                          
+                          return (
+                          <div className="mt-3 flex flex-col md:flex-row gap-4">
+                            {/* Adjust Targets - Left side */}
+                            <div className="bg-gray-50 rounded p-3 flex-1">
+                              <div className="text-xs text-gray-500 font-medium mb-2">🎯 ADJUST TARGETS</div>
+                              <div className="space-y-1">
+                                {Object.keys(holdings).map(curr => {
+                                  const current = holdingsData.allocation[curr] || 0;
+                                  const target = targetAllocation[curr];
+                                  const isActivePercent = targetActiveField.currency === curr && targetActiveField.type === 'percent';
+                                  const isActiveValue = targetActiveField.currency === curr && targetActiveField.type === 'value';
+                                  
+                                  return (
+                                    <div key={curr} className="flex items-center gap-2 text-sm bg-white rounded px-2 py-1">
+                                      <div className="w-2.5 h-2.5 rounded-sm flex-shrink-0" style={{ background: `linear-gradient(135deg, ${currencyColors[curr]}, ${currencyColors[curr]})` }} />
+                                      <span className="w-8 font-medium">{curr}</span>
+                                      <span className={`w-10 text-right ${current > target + 5 ? 'text-orange-500' : current < target - 5 ? 'text-blue-500' : 'text-gray-400'}`}>
+                                        {current.toFixed(0)}%
+                                      </span>
+                                      <span className="text-gray-300">→</span>
+                                      <div className="relative">
+                                        <input
+                                          type="number"
+                                          value={targetAllocation[curr]}
+                                          onChange={(e) => handlePercentChange(curr, e.target.value)}
+                                          onFocus={() => setTargetActiveField({ currency: curr, type: 'percent' })}
+                                          className={`w-14 text-center border rounded px-1 py-0.5 text-sm outline-none ${isActivePercent ? 'border-indigo-400 bg-indigo-50' : 'border-gray-200 bg-white'}`}
+                                        />
+                                        <span className="absolute right-1 top-1/2 -translate-y-1/2 text-xs text-gray-400">%</span>
+                                      </div>
+                                      <div className="relative flex-1">
+                                        <span className="absolute left-1.5 top-1/2 -translate-y-1/2 text-xs text-gray-400">฿</span>
+                                        <input
+                                          type="text"
+                                          value={getTargetValue(curr)}
+                                          onChange={(e) => handleValueChange(curr, e.target.value.replace(/,/g, ''))}
+                                          onFocus={() => {
+                                            setTargetActiveField({ currency: curr, type: 'value' });
+                                            const val = (targetAllocation[curr] / 100) * totalValue;
+                                            setTargetValues(prev => ({ ...prev, [curr]: val > 0 ? Math.round(val).toString() : '' }));
+                                          }}
+                                          onBlur={() => setTargetActiveField({ currency: null, type: null })}
+                                          className={`w-full text-right border rounded pl-4 pr-1 py-0.5 text-sm outline-none ${isActiveValue ? 'border-indigo-400 bg-indigo-50' : 'border-gray-200 bg-white'}`}
+                                          placeholder="0"
+                                        />
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                              <div className="flex items-center gap-2 text-sm mt-2 px-2 py-1 border-t border-gray-300">
+                                <span className="w-11"></span>
+                                <span className="w-10 text-right font-medium text-gray-500">Total:</span>
+                                <span className="w-1"></span>
+                                <span className={`w-14 text-center font-bold ${Math.abs(Object.values(targetAllocation).reduce((a,b) => a+b, 0) - 100) < 1 ? 'text-green-600' : 'text-orange-500'}`}>
+                                  {Object.values(targetAllocation).reduce((a,b) => a+b, 0).toFixed(0)}%
+                                </span>
+                                <span className="flex-1 text-right font-medium text-gray-500">
+                                  ฿{Math.round(totalValue).toLocaleString()}
+                                </span>
+                              </div>
+                            </div>
+                            {/* Bar Chart - Right side */}
+                            <div className="bg-gray-50 rounded p-3 flex-1 flex items-center justify-center">
+                              <AllocationBarChart 
+                                currentAllocation={holdingsData.allocation}
+                                targetAllocation={targetAllocation}
+                              />
+                            </div>
+                          </div>
+                          );
+                        })()}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Summary Section */}
+            <div className="bg-white rounded-lg border border-gray-200 p-3 mb-4">
+              <div 
+                className="flex justify-between items-center cursor-pointer"
+                onClick={() => setShowSummary(!showSummary)}
+              >
+                <h2 className="font-bold text-gray-800">📊 Summary & Recommendations</h2>
+                <span className="text-gray-400">{showSummary ? '▼' : '▶'}</span>
+              </div>
+              
+              {showSummary && (
+                <div className="mt-3">
+              
+              {/* Recommendations Section */}
+              <div className="bg-blue-50 rounded-lg p-3 mb-3">
+                <div className="text-sm font-bold text-blue-800 mb-2">💡 RECOMMENDATIONS</div>
+                
+                {/* Rebalancing Advice - show if holdings entered */}
+                {pairData && holdingsData?.total > 0 && getRebalancingAdvice().length > 0 && (
+                  <div className="bg-white rounded p-2 mb-3">
+                    <div className="text-xs text-gray-500 font-medium mb-2">🎯 REBALANCING ACTIONS</div>
+                    <div className="space-y-2">
+                      {getRebalancingAdvice().slice(0, 3).map(item => {
+                        const action = item.diff > 0 ? 'reduce' : 'increase';
+                        const isGoodTime = item.marketCondition === 'good_to_buy' && action === 'increase';
+                        const isBadTime = item.marketCondition === 'expensive_to_buy' && action === 'increase';
+                        
+                        return (
+                          <div key={item.currency} className={`p-2 rounded text-sm ${
+                            isGoodTime ? 'bg-green-50 border border-green-200' : 
+                            isBadTime ? 'bg-red-50 border border-red-200' : 
+                            'bg-gray-50'
+                          }`}>
+                            <div className="flex items-center justify-between">
+                              <span>
+                                {currencyInfo[item.currency].flag}
+                                <span className="font-medium ml-1">{item.currency}</span>
+                                <span className="text-gray-500 ml-1">
+                                  {item.current.toFixed(0)}% → {item.target.toFixed(0)}%
+                                </span>
+                              </span>
+                              {isGoodTime && <span className="text-green-600 text-xs">🔥 Great timing!</span>}
+                              {isBadTime && <span className="text-red-600 text-xs">⚠️ Wait if possible</span>}
+                            </div>
+                            <div className="text-xs text-gray-600 mt-1">
+                              {action === 'reduce' ? (
+                                <span>Consider converting ฿{Math.abs(item.diffValue).toLocaleString(undefined, { maximumFractionDigits: 0 })} worth to other currencies</span>
+                              ) : (
+                                <span>Consider adding ฿{Math.abs(item.diffValue).toLocaleString(undefined, { maximumFractionDigits: 0 })} worth</span>
+                              )}
+                              {item.currency !== 'THB' && (
+                                <span className="text-gray-400 ml-1">
+                                  (Rate at {item.percentile}% percentile)
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
+                
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="bg-white rounded p-2">
+                    <div className="text-xs text-gray-500 font-medium">FOR STOCK PURCHASES (need USD)</div>
+                    {pairData && pairData['THB/USD'] && (
+                      <div className="mt-1">
+                        {(() => {
+                          const currentUSDPct = holdingsData?.allocation?.USD || 0;
+                          const targetUSDPct = targetAllocation.USD;
+                          const underweightUSD = currentUSDPct < targetUSDPct - 5;
+                          const goodRate = pairData['THB/USD'].percentile3y >= 70;
+                          
+                          if (goodRate && underweightUSD) {
+                            return (
+                              <div className="text-green-700 font-medium">🔥 Strong buy — great rate + you're underweight</div>
+                            );
+                          } else if (pairData['THB/USD'].percentile3y >= 85) {
+                            return (
+                              <div className="text-green-700 font-medium">✅ Great time to buy USD with THB</div>
+                            );
+                          } else if (pairData['THB/USD'].percentile3y >= 60) {
+                            return (
+                              <div className="text-lime-600 font-medium">👍 Good time to accumulate USD</div>
+                            );
+                          } else if (pairData['THB/USD'].percentile3y >= 40) {
+                            return (
+                              <div className="text-yellow-600 font-medium">⏳ Neutral — consider waiting</div>
+                            );
+                          } else {
+                            return (
+                              <div className="text-red-600 font-medium">⚠️ Poor time — wait if possible</div>
+                            );
+                          }
+                        })()}
+                        <div className="text-xs text-gray-500 mt-1">
+                          THB→USD at {pairData['THB/USD'].percentile3y}% (3yr) • Rate: {pairData['THB/USD'].current.toFixed(2)}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                  <div className="bg-white rounded p-2">
+                    <div className="text-xs text-gray-500 font-medium">FOR SAVINGS/HOLDING</div>
+                    {pairData && (() => {
+                      const currentEURPct = holdingsData?.allocation?.EUR || 0;
+                      const targetEURPct = targetAllocation.EUR;
+                      const underweightEUR = currentEURPct < targetEURPct - 5;
+                      
+                      return (
+                        <div className="mt-1">
+                          <div className="text-blue-700 font-medium">
+                            🏦 Best to hold: EUR (more stable)
+                          </div>
+                          <div className="text-xs text-gray-500 mt-1">
+                            EUR at {pairData['THB/EUR'].percentile3y}% vs USD at {pairData['THB/USD'].percentile3y}%
+                          </div>
+                          <div className="text-xs text-gray-400 mt-1">
+                            EUR costs {((pairData['THB/EUR'].current / pairData['THB/USD'].current - 1) * 100).toFixed(0)}% more per unit
+                            {underweightEUR && <span className="text-blue-600 ml-1">• You're underweight EUR</span>}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                </div>
+              </div>
+              
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-4">
+                <div className="px-1">
+                  <div className="text-xs text-gray-500 font-medium mb-2">CURRENCY STRENGTH</div>
+                  <div className="space-y-1">
+                    {strengthRanking.map((item, idx) => (
+                      <div key={item.currency} className="flex items-center justify-between text-sm bg-gray-50 rounded px-2 py-1">
+                        <div className="flex items-center gap-2">
+                          <span className="text-gray-400 w-4 text-xs">{idx + 1}.</span>
+                          <span>{currencyInfo[item.currency].flag}</span>
+                          <span className="font-medium">{item.currency}</span>
+                        </div>
+                        <span className={`font-medium ${item.avgPercentile >= 50 ? 'text-green-600' : 'text-red-600'}`}>
+                          {item.avgPercentile.toFixed(0)}%
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="px-1">
+                  <div className="text-xs text-gray-500 font-medium mb-2">🔥 OPPORTUNITIES</div>
+                  {bestBuys.length > 0 ? (
+                    <div className="space-y-1">
+                      {bestBuys.map(item => {
+                        const rarity = getRarityLabel(item.data.percentile3y);
+                        return (
+                          <div key={item.pair} className={`text-sm ${rarity.bg} rounded px-2 py-1.5`}>
+                            <div className="flex items-center justify-between">
+                              <span>
+                                <span className="font-medium">{item.from}</span>
+                                <span className="text-gray-500"> → </span>
+                                <span className="font-medium">{item.target}</span>
+                              </span>
+                              <span className={`text-xs ${rarity.color}`}>{rarity.fire}</span>
+                            </div>
+                            <div className="text-xs text-gray-500">{rarity.sub}</div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="text-sm text-gray-400">No strong opportunities</div>
+                  )}
+                </div>
+
+                <div className="px-1">
+                  <div className="text-xs text-gray-500 font-medium mb-2">📉 WEAK CURRENCIES</div>
+                  {reduceExposure.length > 0 ? (
+                    <div className="space-y-1">
+                      {reduceExposure.map(item => (
+                        <div key={item.currency} className="text-sm bg-amber-50 rounded px-2 py-1.5">
+                          <div className="flex items-center justify-between">
+                            <span>
+                              {currencyInfo[item.currency].flag}
+                              <span className="font-medium ml-1">{item.currency}</span>
+                            </span>
+                            <span className="text-amber-700 text-xs">At {item.percentile.toFixed(0)}%</span>
+                          </div>
+                          <div className="text-xs text-gray-500">
+                            Cheap to buy • Risky to hold
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : (
+                    <div className="text-sm text-gray-400">No weak currencies</div>
+                  )}
+                </div>
+              </div>
+                </div>
+              )}
+            </div>
+
+            {/* Transfer Calculator Section */}
+            <div className="bg-white rounded-lg border border-gray-200 p-3 mb-4">
+              <div 
+                className="flex justify-between items-center cursor-pointer"
+                onClick={() => setShowTransferCalc(!showTransferCalc)}
+              >
+                <h2 className="font-bold text-gray-800">💱 Transfer Calculator</h2>
+                <span className="text-gray-400">{showTransferCalc ? '▼' : '▶'}</span>
+              </div>
+              
+              {showTransferCalc && pairData && (() => {
+                const { fromCurrency, toCurrency } = transferCalc;
+                
+                // Get mid-market rate
+                let midMarketRate = 1;
+                if (fromCurrency !== toCurrency) {
+                  const pair = `${fromCurrency}/${toCurrency}`;
+                  const inversePair = `${toCurrency}/${fromCurrency}`;
+                  if (pairData[pair]) {
+                    midMarketRate = pairData[pair].current;
+                  } else if (pairData[inversePair]) {
+                    midMarketRate = 1 / pairData[inversePair].current;
+                  } else {
+                    const fromRate = fromCurrency === 'EUR' ? 1 : pairData[`${fromCurrency}/EUR`]?.current || (1 / pairData[`EUR/${fromCurrency}`]?.current);
+                    const toRate = toCurrency === 'EUR' ? 1 : pairData[`${toCurrency}/EUR`]?.current || (1 / pairData[`EUR/${toCurrency}`]?.current);
+                    midMarketRate = fromRate / toRate;
+                  }
+                }
+                
+                const effectiveBankRate = tcBankRate !== '' ? parseFloat(tcBankRate) : midMarketRate;
+                const sendFee = tcSendFee !== '' ? Math.abs(parseFloat(tcSendFee)) : 0;
+                const wireFee = tcWireFee !== '' ? Math.abs(parseFloat(tcWireFee)) : 0;
+                
+                // Calculate results
+                let calcReceive = '';
+                let calcSend = '';
+                let breakdown = null;
+                
+                if (tcSend !== '' && (tcActiveField === 'send' || tcReceive === '')) {
+                  const sendAmount = parseFloat(tcSend) || 0;
+                  const afterSendFee = sendAmount - sendFee;
+                  const converted = afterSendFee / effectiveBankRate;
+                  const finalReceive = converted - wireFee;
+                  calcReceive = finalReceive > 0 ? finalReceive.toFixed(2) : '0';
+                  
+                  if (sendAmount > 0) {
+                    breakdown = { direction: 'send', sendAmount, afterSendFee, converted, finalReceive };
+                  }
+                } else if (tcReceive !== '' && tcActiveField === 'receive') {
+                  const receiveAmount = parseFloat(tcReceive) || 0;
+                  const beforeWireFee = receiveAmount + wireFee;
+                  const converted = beforeWireFee * effectiveBankRate;
+                  const totalSend = converted + sendFee;
+                  calcSend = totalSend > 0 ? totalSend.toFixed(2) : '0';
+                  
+                  if (receiveAmount > 0) {
+                    breakdown = { direction: 'receive', receiveAmount, beforeWireFee, converted, totalSend };
+                  }
+                }
+                
+                const actualSend = parseFloat(tcActiveField === 'send' ? tcSend : calcSend) || 0;
+                const actualReceive = parseFloat(tcActiveField === 'receive' ? tcReceive : calcReceive) || 0;
+                const idealReceive = actualSend / midMarketRate;
+                const costDifference = idealReceive - actualReceive;
+                const costPercentage = idealReceive > 0 ? (costDifference / idealReceive) * 100 : 0;
+                const spreadPercentage = ((effectiveBankRate - midMarketRate) / midMarketRate) * 100;
+                
+                return (
+                  <div className="mt-3 border-t pt-3">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mb-3">
+                      <div>
+                        <label className="text-xs text-gray-500 mb-1 block">From</label>
+                        <select
+                          value={fromCurrency}
+                          onChange={(e) => setTransferCalc(prev => ({ ...prev, fromCurrency: e.target.value }))}
+                          className="border rounded px-2 py-1 text-sm w-full"
+                        >
+                          {Object.keys(currencyInfo).map(c => (
+                            <option key={c} value={c}>{currencyInfo[c].flag} {c}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="text-xs text-gray-500 mb-1 block">To</label>
+                        <select
+                          value={toCurrency}
+                          onChange={(e) => setTransferCalc(prev => ({ ...prev, toCurrency: e.target.value }))}
+                          className="border rounded px-2 py-1 text-sm w-full"
+                        >
+                          {Object.keys(currencyInfo).map(c => (
+                            <option key={c} value={c}>{currencyInfo[c].flag} {c}</option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="text-xs text-gray-500 mb-1 block">You send ({fromCurrency})</label>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={tcSend}
+                          onFocus={() => setTcActiveField('send')}
+                          onChange={(e) => setTcSend(e.target.value)}
+                          placeholder="0"
+                          className={`border rounded px-2 py-1 text-sm w-full ${tcActiveField === 'send' && tcSend ? 'border-blue-400 bg-blue-50' : ''}`}
+                        />
+                      </div>
+                      <div>
+                        <label className="text-xs text-gray-500 mb-1 block">They receive ({toCurrency})</label>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={tcReceive}
+                          onFocus={() => setTcActiveField('receive')}
+                          onChange={(e) => setTcReceive(e.target.value)}
+                          placeholder="0"
+                          className={`border rounded px-2 py-1 text-sm w-full ${tcActiveField === 'receive' && tcReceive ? 'border-blue-400 bg-blue-50' : ''}`}
+                        />
+                      </div>
+                    </div>
+                    
+                    {/* Calculated Result */}
+                    {(calcSend || calcReceive) && (
+                      <div className="bg-green-50 border border-green-200 rounded-lg p-3 mb-3">
+                        <div className="flex justify-between items-center">
+                          {tcActiveField === 'send' && calcReceive && (
+                            <>
+                              <span className="text-sm text-gray-600">They will receive:</span>
+                              <span className="text-lg font-bold text-green-700">{currencyInfo[toCurrency].symbol}{calcReceive}</span>
+                            </>
+                          )}
+                          {tcActiveField === 'receive' && calcSend && (
+                            <>
+                              <span className="text-sm text-gray-600">You need to send:</span>
+                              <span className="text-lg font-bold text-blue-700">{currencyInfo[fromCurrency].symbol}{calcSend}</span>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                    
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 mb-3">
+                      <div>
+                        <label className="text-xs text-gray-500 mb-1 block">Bank Rate (optional)</label>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={tcBankRate}
+                          onChange={(e) => setTcBankRate(e.target.value)}
+                          placeholder={midMarketRate.toFixed(4)}
+                          className="border rounded px-2 py-1 text-sm w-full"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-xs text-gray-500 mb-1 block">Send Fee ({fromCurrency})</label>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={tcSendFee}
+                          onChange={(e) => setTcSendFee(e.target.value)}
+                          placeholder="0"
+                          className="border rounded px-2 py-1 text-sm w-full"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-xs text-gray-500 mb-1 block">Wire Fee ({toCurrency})</label>
+                        <input
+                          type="text"
+                          inputMode="decimal"
+                          value={tcWireFee}
+                          onChange={(e) => setTcWireFee(e.target.value)}
+                          placeholder="0"
+                          className="border rounded px-2 py-1 text-sm w-full"
+                        />
+                      </div>
+                    </div>
+                    
+                    {/* Calculation Breakdown */}
+                    {breakdown && (
+                      <div className="bg-blue-50 rounded-lg p-3 mb-3">
+                        <div className="text-xs font-medium text-blue-800 mb-2">📝 CALCULATION BREAKDOWN</div>
+                        <div className="space-y-1 text-sm">
+                          {breakdown.direction === 'send' ? (
+                            <>
+                              <div className="flex justify-between">
+                                <span className="text-gray-600">You send</span>
+                                <span className="font-medium">{currencyInfo[fromCurrency].symbol}{breakdown.sendAmount.toLocaleString()}</span>
+                              </div>
+                              {sendFee > 0 && (
+                                <div className="flex justify-between text-red-600">
+                                  <span>− Send fee</span>
+                                  <span>−{currencyInfo[fromCurrency].symbol}{sendFee.toLocaleString()}</span>
+                                </div>
+                              )}
+                              <div className="flex justify-between border-t pt-1">
+                                <span className="text-gray-600">Amount to convert</span>
+                                <span>{currencyInfo[fromCurrency].symbol}{breakdown.afterSendFee.toLocaleString()}</span>
+                              </div>
+                              <div className="flex justify-between text-gray-500 text-xs">
+                                <span>÷ {effectiveBankRate.toFixed(4)} rate</span>
+                                <span>= {currencyInfo[toCurrency].symbol}{breakdown.converted.toFixed(2)}</span>
+                              </div>
+                              {wireFee > 0 && (
+                                <div className="flex justify-between text-red-600">
+                                  <span>− Wire fee</span>
+                                  <span>−{currencyInfo[toCurrency].symbol}{wireFee.toLocaleString()}</span>
+                                </div>
+                              )}
+                              <div className="flex justify-between border-t pt-1 font-medium text-green-700">
+                                <span>They receive</span>
+                                <span>{currencyInfo[toCurrency].symbol}{breakdown.finalReceive.toFixed(2)}</span>
+                              </div>
+                            </>
+                          ) : (
+                            <>
+                              <div className="flex justify-between">
+                                <span className="text-gray-600">They need to receive</span>
+                                <span className="font-medium">{currencyInfo[toCurrency].symbol}{breakdown.receiveAmount.toLocaleString()}</span>
+                              </div>
+                              {wireFee > 0 && (
+                                <div className="flex justify-between text-red-600">
+                                  <span>+ Wire fee</span>
+                                  <span>+{currencyInfo[toCurrency].symbol}{wireFee.toLocaleString()}</span>
+                                </div>
+                              )}
+                              <div className="flex justify-between border-t pt-1">
+                                <span className="text-gray-600">Amount before wire fee</span>
+                                <span>{currencyInfo[toCurrency].symbol}{breakdown.beforeWireFee.toLocaleString()}</span>
+                              </div>
+                              <div className="flex justify-between text-gray-500 text-xs">
+                                <span>× {effectiveBankRate.toFixed(4)} rate</span>
+                                <span>= {currencyInfo[fromCurrency].symbol}{breakdown.converted.toFixed(2)}</span>
+                              </div>
+                              {sendFee > 0 && (
+                                <div className="flex justify-between text-red-600">
+                                  <span>+ Send fee</span>
+                                  <span>+{currencyInfo[fromCurrency].symbol}{sendFee.toLocaleString()}</span>
+                                </div>
+                              )}
+                              <div className="flex justify-between border-t pt-1 font-medium text-blue-700">
+                                <span>You need to send</span>
+                                <span>{currencyInfo[fromCurrency].symbol}{breakdown.totalSend.toFixed(2)}</span>
+                              </div>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    )}
+                    
+                    {/* Rate Comparison */}
+                    <div className="bg-gray-50 rounded-lg p-3">
+                      <div className="grid grid-cols-2 gap-4">
+                        <div>
+                          <div className="text-xs text-gray-500">Mid-market rate</div>
+                          <div className="font-medium">{midMarketRate.toFixed(4)} {fromCurrency}/{toCurrency}</div>
+                        </div>
+                        <div>
+                          <div className="text-xs text-gray-500">Your bank rate</div>
+                          <div className="font-medium">{effectiveBankRate.toFixed(4)} {fromCurrency}/{toCurrency}</div>
+                          {tcBankRate !== '' && (
+                            <div className={`text-xs ${spreadPercentage > 0 ? 'text-red-600' : 'text-green-600'}`}>
+                              {spreadPercentage > 0 ? '+' : ''}{spreadPercentage.toFixed(2)}% spread
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      
+                      {actualSend > 0 && (
+                        <>
+                          <div className="border-t mt-3 pt-3 grid grid-cols-2 gap-4">
+                            <div>
+                              <div className="text-xs text-gray-500">At mid-market (no fees)</div>
+                              <div className="font-medium text-green-700">{currencyInfo[toCurrency].symbol}{idealReceive.toFixed(2)}</div>
+                            </div>
+                            <div>
+                              <div className="text-xs text-gray-500">Actual received</div>
+                              <div className="font-medium text-blue-700">{currencyInfo[toCurrency].symbol}{actualReceive.toFixed(2)}</div>
+                            </div>
+                          </div>
+                          
+                          {(sendFee > 0 || wireFee > 0 || tcBankRate !== '') && (
+                            <div className="border-t mt-3 pt-3">
+                              <div className="flex justify-between items-center">
+                                <div className="text-xs text-gray-500">Total cost of transfer</div>
+                                <div className="text-red-600 font-medium">
+                                  {currencyInfo[toCurrency].symbol}{costDifference.toFixed(2)} ({costPercentage.toFixed(2)}%)
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
+            </div>
+
+            {/* Sections */}
+            <div className="space-y-4">
+              {generateSections().map((section) => {
+                const bestOption = getBestOption(section.pairs);
+                const isExpanded = showSections[section.id] !== false; // Default to expanded if not set
+                const numPairs = section.pairs.length;
+                
+                return (
+                  <div key={section.id} className="bg-white rounded-lg border border-gray-200 p-3">
+                    <div 
+                      className="flex items-center justify-between cursor-pointer"
+                      onClick={() => setShowSections(prev => ({ ...prev, [section.id]: !isExpanded }))}
+                    >
+                      <div className="flex items-center gap-2">
+                        <span className="text-lg">{section.targetFlag}</span>
+                        <h2 className="font-bold text-gray-800">{section.title}</h2>
+                        {bestOption && (
+                          <span className="text-xs text-gray-400">
+                            Best: <span className="text-green-600 font-medium">{bestOption}</span>
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-gray-400">{isExpanded ? '▼' : '▶'}</span>
+                    </div>
+
+                    {isExpanded && section.pairs.length > 0 && (
+                      <div className={`grid gap-2 mt-3 ${numPairs === 1 ? 'grid-cols-1 max-w-xs' : numPairs === 2 ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1 sm:grid-cols-2 md:grid-cols-3'}`}>
+                        {section.pairs.map((item) => (
+                          <ComparisonCard 
+                            key={item.pair} 
+                            pair={item.pair} 
+                            from={item.from} 
+                            isBest={item.from === bestOption}
+                          />
+                        ))}
+                      </div>
+                    )}
+                    
+                    {isExpanded && section.pairs.length === 0 && (
+                      <div className="mt-3 text-sm text-gray-400 text-center py-4">
+                        Add holdings in other currencies to see conversion options
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+              
+              {generateSections().length === 0 && (
+                <div className="bg-white rounded-lg border border-gray-200 p-6 text-center text-gray-500">
+                  Enter your holdings above to see currency conversion comparisons
+                </div>
+              )}
+            </div>
+
+            {/* Legend */}
+            <div className="mt-4 bg-white rounded-lg p-2 border border-gray-200">
+              <div className="text-xs text-gray-500 text-center">
+                <span className="font-medium">Percentile:</span> How this rate compares to past 3 years (higher = better) •
+                <span className="font-medium ml-2">Trend:</span> 3m vs 12m shows if at peak or declining
+              </div>
+            </div>
+            
+            <div className="mt-2 text-xs text-gray-400 text-center">
+              Data source: Frankfurter API (European Central Bank rates)
+            </div>
+          </div>
+        </div>
+      );
+    };
+
+    ReactDOM.createRoot(document.getElementById('root')).render(<CurrencyTimingTool />);
+  </script>
+</body>
+</html>
